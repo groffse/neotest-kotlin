@@ -17,7 +17,19 @@ M.Adapter = { name = "neotest-kotest" }
 ---@param dir string @Directory to treat as cwd
 ---@return string | nil @Absolute root dir of test suite
 function M.Adapter.root(dir)
-  return lib.files.match_root_pattern("gradlew")(dir)
+  local root = lib.files.match_root_pattern("pom.xml", "gradlew", "build.gradle", "build.gradle.kts")(dir)
+  return root
+end
+
+---Check if the current project is a maven project
+---@param dir string
+---@return boolean
+function M.is_maven_project(dir)
+  local root = M.Adapter.root(dir)
+  if not root then
+    return false
+  end
+  return lib.files.exists(root .. "/pom.xml")
 end
 
 ---Filter directories when searching for test files
@@ -91,18 +103,26 @@ function M.Adapter.build_spec(args)
   local pos = tree:data()
   local tests = "*"
 
+  local root = M.Adapter.root(pos.path)
+
   ---@type neotest.RunSpec
   local run_spec = {
-    cwd = M.Adapter.root(pos.path),
+    cwd = root,
     context = {
       results_path = results_path,
       path = pos.path,
     },
   }
 
+  local is_maven = M.is_maven_project(root or pos.path)
+
   if pos.type == "dir" then
     local package = dir_determine_package(pos.path) .. ".*"
-    run_spec.command = command.build(tests, package, results_path)
+    if is_maven then
+      run_spec.command = command.build_maven(tests, package, results_path, root)
+    else
+      run_spec.command = command.build(tests, package, results_path)
+    end
   elseif
     pos.type == "file"
     or pos.type == "namespace"
@@ -114,7 +134,11 @@ function M.Adapter.build_spec(args)
       treesitter.list_all_classes(pos.path)[1]
     )
 
-    run_spec.command = command.build(tests, package, results_path)
+    if is_maven then
+      run_spec.command = command.build_maven(tests, package, results_path, root)
+    else
+      run_spec.command = command.build(tests, package, results_path)
+    end
   end
 
   print(run_spec.command)
@@ -141,9 +165,16 @@ function M.Adapter.results(spec, result, tree)
   local result_path = spec.context.results_path
   local path = spec.context.path
 
-  ---@type string[]
-  local lines = lib.files.read_lines(result_path)
-  return output_parser.parse_lines(lines, path)
+  local is_maven = M.is_maven_project(spec.cwd or path)
+
+  if is_maven then
+    local root = spec.cwd or M.Adapter.root(path)
+    return output_parser.parse_maven_xml_results(root, path, result_path)
+  else
+    ---@type string[]
+    local lines = lib.files.read_lines(result_path)
+    return output_parser.parse_lines(lines, path)
+  end
 end
 
 return M.Adapter

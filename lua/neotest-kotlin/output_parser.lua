@@ -142,6 +142,119 @@ function M.determine_all_classes(path)
   return results
 end
 
+---Parses the maven sure fire xml results.
+---@param root string the project root
+---@param path string the path of the file executed
+---@param result_path string the raw output file
+---@return table<string, neotest.Result>
+function M.parse_maven_xml_results(root, path, result_path)
+  local results = {}
+  local classes = M.determine_all_classes(path)
+
+  local lib = require("neotest.lib")
+
+  local function process_xml_file(xml_path)
+    if not lib.files.exists(xml_path) then
+      return
+    end
+
+    local xml_data = lib.files.read(xml_path)
+    if not xml_data or xml_data == "" then
+      return
+    end
+
+    local xml_lib = require("neotest.lib.xml")
+    local success, parsed = pcall(xml_lib.parse, xml_data)
+    if not success or not parsed or not parsed.testsuite then
+      return
+    end
+
+    local testcases = parsed.testsuite.testcase
+    if not testcases then
+      return
+    end
+
+    -- xml2lua parses single elements as object, but multiple as array.
+    -- Normalize to array to make it easy to process
+    if #testcases == 0 and testcases._attr then
+      testcases = { testcases }
+    end
+
+    for _, testcase in ipairs(testcases) do
+      if not testcase._attr or not testcase._attr.classname or not testcase._attr.name then
+        goto continue
+      end
+
+      local classname = testcase._attr.classname
+      if not classes[classname] then
+        goto continue
+      end
+
+      local test_name = testcase._attr.name
+      local id = M.parse_test_id(classname .. " > " .. test_name, classes)
+      if not id then
+        goto continue
+      end
+
+      local status = "passed"
+      local errors = {}
+      local short = nil
+
+      if testcase.failure then
+        status = "failed"
+        -- handle multi failures which are array vs single failure which is object
+        local failure = testcase.failure
+        if failure._attr then
+          -- Single failure
+          short = failure._attr.message
+          table.insert(errors, { message = failure._attr.message or "Test failed" })
+        else
+          -- Maybe multiple failures?
+          local failure_node = failure[1] or failure
+          if type(failure_node) == "table" and failure_node._attr then
+            short = failure_node._attr.message
+            table.insert(errors, { message = failure_node._attr.message or "Test failed" })
+          elseif type(failure_node) == "string" then
+            short = failure_node
+            table.insert(errors, { message = failure_node })
+          end
+        end
+      elseif testcase.skipped then
+        status = "skipped"
+      end
+
+      results[id] = {
+        short = short or test_name,
+        status = status,
+        output = result_path, -- Pointing back to standard output which may have more logs
+        errors = #errors > 0 and errors or nil,
+      }
+
+      ::continue::
+    end
+  end
+
+  if not root then
+    return results
+  end
+
+  local surefire_reports = root .. "/target/surefire-reports"
+  if lib.files.exists(surefire_reports) then
+    for _, file in ipairs(vim.fn.glob(surefire_reports .. "/*.xml", true, true)) do
+      process_xml_file(file)
+    end
+  end
+
+  local failsafe_reports = root .. "/target/failsafe-reports"
+  if lib.files.exists(failsafe_reports) then
+    for _, file in ipairs(vim.fn.glob(failsafe_reports .. "/*.xml", true, true)) do
+      process_xml_file(file)
+    end
+  end
+
+  return results
+end
+
 ---Parses test output for Kotest
 ---@param output string[] all lines of output associated with this test failure
 ---@param class_to_path table<string, string> fully qualified class name to path
